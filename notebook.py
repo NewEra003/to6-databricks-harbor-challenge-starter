@@ -226,7 +226,118 @@ print(f"withholding_amt: {check['missing_flagged']} missing (flag = 1), {check['
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Create features_validate (2023 holdout)
+# features_validate: the 2023 returns with a closed result, with the same columns as features_train.
+# Rule 5: 2023 only judges the candidates; it never trains a model or any fitted step.
+FEATURES_VALIDATE = f"{OUTPUT_SCHEMA}.features_validate"
+train_columns = spark.table(FEATURES_TRAIN).columns
+
+features_validate = (
+    closed.filter((F.col("tax_year") == 2023) & F.col("exam_result").isNotNull())
+    .select(*train_columns)
+)
+features_validate.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(FEATURES_VALIDATE)
+
+saved_validate = spark.table(FEATURES_VALIDATE)
+assert saved_validate.columns == train_columns
+v = saved_validate.agg(F.count("*").alias("rows"), F.min("tax_year").alias("lo"), F.max("tax_year").alias("hi"),
+                       F.sum(F.col("exam_result").isNull().cast("int")).alias("null_label")).first()
+assert (v["lo"], v["hi"], v["null_label"]) == (2023, 2023, 0)
+assert v["rows"] == closed.filter((F.col("tax_year") == 2023) & F.col("exam_result").isNotNull()).count()
+print(f"Wrote {FEATURES_VALIDATE}: {v['rows']} rows, {len(train_columns)} columns")
+
+# COMMAND ----------
+
+# DBTITLE 1,Train and record two candidates
+# Outcome 3: two candidates of different model types, each its own MLflow run in EXPERIMENT (rule 6).
+# Fit on 2020-2022 only; judge on 2023 (rule 5). Label: change = 1, no change = 0.
+import mlflow
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, confusion_matrix
+
+CAPACITY_PER_100 = 4
+
+# Manual override: leave the "capacity_override" widget empty to use the base capacity (4 per 100 scored).
+# Enter a whole number to flag fewer returns. Rule 7: the list never holds more than the base capacity,
+# so an override above it is refused. The base capacity cutoff is still computed and logged.
+dbutils.widgets.text("capacity_override", "", "Capacity override (blank = 4 per 100)")
+_override_text = dbutils.widgets.get("capacity_override").strip()
+CAPACITY_OVERRIDE = int(_override_text) if _override_text else None
+
+
+def to_xy(table_name):
+    """Same feature steps for every split; fixed row order by return_id."""
+    pdf = prepare_features(spark.table(table_name)).orderBy("return_id").toPandas()
+    return pdf["return_id"].to_numpy(dtype=str), pdf[FEATURES].astype(float), (pdf["exam_result"] == "change").astype(int).to_numpy()
+
+
+def capacity_flags(scores, ids, override=None):
+    """Rule 7: base capacity = 4 per 100 scored. Order by score (high first); ties broken by return_id (ascending).
+    Returns the flags, the base capacity cutoff score, the base capacity and the number actually flagged."""
+    k = len(scores) * CAPACITY_PER_100 // 100
+    if override is not None and not (0 < override <= k):
+        raise ValueError(f"capacity_override must be between 1 and the base capacity {k}; got {override}.")
+    k_used = k if override is None else override
+    order = np.lexsort((ids, -scores))
+    flags = np.zeros(len(scores), dtype=int)
+    flags[order[:k_used]] = 1
+    return flags, scores[order[k - 1]], k, k_used
+
+
+train_ids, X_train, y_train = to_xy(FEATURES_TRAIN)
+valid_ids, X_valid, y_valid = to_xy(FEATURES_VALIDATE)
+
+candidates = {
+    "logistic_regression": (make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000)),
+                            "StandardScaler + LogisticRegression(max_iter=1000)"),
+    "decision_tree": (DecisionTreeClassifier(max_depth=3, random_state=0),
+                      "DecisionTreeClassifier(max_depth=3, random_state=0)"),
+}
+
+mlflow.set_experiment(EXPERIMENT)
+results = {}
+for run_name, (model, settings) in candidates.items():
+    with mlflow.start_run(run_name=run_name) as run:
+        model.fit(X_train, y_train)                      # fit on 2020-2022 only
+        change_score = model.predict_proba(X_valid)[:, 1]  # positive-class (change) score
+        accuracy = accuracy_score(y_valid, model.predict(X_valid))
+        selected, cutoff, capacity, capacity_used = capacity_flags(change_score, valid_ids, CAPACITY_OVERRIDE)
+        tn, fp, fn, tp = confusion_matrix(y_valid, selected, labels=[0, 1]).ravel()
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        recall = tp / (tp + fn) if (tp + fn) else 0.0
+
+        mlflow.log_params({
+            "model_type": type(model[-1] if hasattr(model, "steps") else model).__name__,
+            "settings": settings,
+            "features": ",".join(FEATURES),
+            "train_split": "tax_year 2020-2022, closed results",
+            "eval_split": "tax_year 2023, closed results",
+            "measure": "flags = top 4 per 100 by change_score, ties by return_id ascending",
+            "capacity_override": "none" if CAPACITY_OVERRIDE is None else str(CAPACITY_OVERRIDE),
+        })
+        mlflow.log_metrics({
+            "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+            "precision": float(precision), "recall": float(recall),
+            "accuracy": float(accuracy), "baseline_accuracy": float(BASELINE_ACCURACY),
+            "capacity": int(capacity), "capacity_used": int(capacity_used), "capacity_cutoff": float(cutoff), "n_flagged": int(selected.sum()), "n_scored": len(selected),
+        })
+    results[run_name] = {"run_id": run.info.run_id, "model": model, "change_score": change_score, "selected": selected}
+
+run_ids = [results[name]["run_id"] for name in candidates]
+
+# Compare the candidates from what the runs recorded, beside the accuracy to beat.
+comparison = pd.DataFrame([
+    {"run_name": name, "run_id": rid, **{m: mlflow.get_run(rid).data.metrics[m]
+     for m in ["accuracy", "baseline_accuracy", "tn", "fp", "fn", "tp", "precision", "recall", "n_scored", "capacity", "capacity_used", "capacity_cutoff", "n_flagged"]}}
+    for name, rid in zip(candidates, run_ids)
+])
+comparison["beats_baseline"] = comparison["accuracy"] > comparison["baseline_accuracy"]
+display(comparison)
 
 # COMMAND ----------
 
@@ -253,13 +364,176 @@ def export_candidate_runs(first_run_id, second_run_id):
 
 # COMMAND ----------
 
+# DBTITLE 1,Export this execution's two runs
+# Write outputs/runs.csv from the two runs logged in this execution, then read it back to check.
+export_candidate_runs(run_ids[0], run_ids[1])
+runs_csv = pd.read_csv(OUTPUTS / "runs.csv")
+required = [f"metrics.{m}" for m in ["tn", "fp", "fn", "tp", "precision", "recall"]]
+assert len(runs_csv) == 2 and set(runs_csv["run_id"]) == set(run_ids)
+assert all(c in runs_csv.columns for c in required), [c for c in required if c not in runs_csv.columns]
+display(runs_csv[["run_id", "run_name"] + required + ["metrics.accuracy", "metrics.baseline_accuracy"]])
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 4. Set the group's list
 # MAGIC See CHALLENGE.md, outcome 4, and rule 7.
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,2023 errors per candidate, from the runs
+# Outcome 4: each candidate's correct and wrong predictions on the 2023 holdout, read from its MLflow run.
+# tn = no change, not flagged | fp = no change, flagged | fn = change, not flagged | tp = change, flagged.
+ERROR_METRICS = ["tn", "fp", "fn", "tp", "precision", "recall", "capacity", "capacity_cutoff", "n_flagged"]
+run_names = list(candidates)
+
+errors_2023 = pd.DataFrame([
+    {"run_name": name, "run_id": rid, **{m: mlflow.get_run(rid).data.metrics[m] for m in ERROR_METRICS}}
+    for name, rid in zip(run_names, run_ids)
+])
+
+# Recount from the flags in memory: the logged counts must match.
+for name, row in zip(run_names, errors_2023.itertuples()):
+    sel = results[name]["selected"]
+    recount = {"tn": int(((sel == 0) & (y_valid == 0)).sum()), "fp": int(((sel == 1) & (y_valid == 0)).sum()),
+               "fn": int(((sel == 0) & (y_valid == 1)).sum()), "tp": int(((sel == 1) & (y_valid == 1)).sum())}
+    assert all(recount[k] == getattr(row, k) for k in recount), (name, recount)
+display(errors_2023)
+
+# COMMAND ----------
+
+# DBTITLE 1,Capacity check table (rule 7)
+# Rule 7 check: the capacity cutoff is the score of the k-th return (k = 4 per 100 scored).
+# Ties at the cutoff are broken by return_id ascending, so the list never holds more than capacity.
+assert CAPACITY_OVERRIDE is None, "The group's list uses the full capacity: clear the capacity_override widget."
+
+
+def capacity_check(batch, candidate, scores, flags, cutoff, capacity):
+    row = {"batch": batch, "candidate": candidate, "batch_size": len(scores), "capacity": int(capacity),
+           "capacity_cutoff": float(cutoff), "above_cutoff": int((scores > cutoff).sum()),
+           "equal_cutoff": int((scores == cutoff).sum()), "flagged": int(flags.sum()),
+           "flagged_at_cutoff": int(((scores == cutoff) & (flags == 1)).sum())}
+    assert row["flagged"] <= row["capacity"] and row["above_cutoff"] < row["capacity"] <= row["above_cutoff"] + row["equal_cutoff"]
+    return row
+
+
+check_rows = []
+for name in run_names:
+    s, sel = results[name]["change_score"], results[name]["selected"]
+    _, cut, cap, _ = capacity_flags(s, valid_ids)
+    check_rows.append(capacity_check("2023 holdout", name, s, sel, cut, cap))
+display(pd.DataFrame(check_rows))
+
+# COMMAND ----------
+
+# DBTITLE 1,Which error costs more
+# MAGIC %md
+# MAGIC ### Which error costs this group more
+# MAGIC _Draft: restate this reason in your own words in SUBMISSION.md._
+# MAGIC
+# MAGIC **A missed change (fn) costs this group more than a no-change examination (fp).** The group can open only 4 returns for every 100, and those examiner hours are spent either way. A no-change exam wastes about six hours and asks a taxpayer for letters for nothing, but it stays within that fixed capacity. A return that would have changed and is left unopened leaves the tax as filed, and the director's yearly report counts it as missed. So the list **uses the full capacity**: each slot left empty is one more chance to catch a change given up. The candidate is the one that catches the most changes within capacity on 2023 (most tp, so fewest fn), with fewer fp breaking a tie.
+# MAGIC
+# MAGIC On 2023, logistic regression flags 40 with 23 changes caught (fn 72, fp 17). The decision tree catches 22 (fn 73, fp 18), and 10 of its 40 flags come from a 34-way tie at its cutoff broken only by return_id. So logistic regression has fewer of both errors.
+
+# COMMAND ----------
+
+# DBTITLE 1,Choose the candidate
+# Choose by the sentence above: most tp (fewest fn) at full capacity on 2023, then fewest fp. Read from the runs.
+ranked = errors_2023.sort_values(["tp", "fp"], ascending=[False, True]).reset_index(drop=True)
+CHOSEN_NAME, CHOSEN_RUN_ID = ranked.loc[0, "run_name"], ranked.loc[0, "run_id"]
+chosen_model = results[CHOSEN_NAME]["model"]
+print(f"Chosen candidate: {CHOSEN_NAME} (run {CHOSEN_RUN_ID}); 2023 tp={int(ranked.loc[0, 'tp'])}, "
+      f"fn={int(ranked.loc[0, 'fn'])}, fp={int(ranked.loc[0, 'fp'])}, threshold = full capacity, 4 per 100")
+
+# COMMAND ----------
+
+# DBTITLE 1,Create features_test (2024 returns)
+# features_test: this year's new returns (2024), with the same columns as features_validate.
+# None has been examined, so exam_result stays empty; predictions go in their own columns, never in exam_result.
+FEATURES_TEST = f"{OUTPUT_SCHEMA}.features_test"
+validate_columns = spark.table(FEATURES_VALIDATE).columns
+
+new_2024 = spark.table(NEW_TABLE).filter(F.col("tax_year") == 2024).withColumn("exam_result", F.lit(None).cast("string"))
+new_2024.select(*validate_columns).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(FEATURES_TEST)
+
+saved_test = spark.table(FEATURES_TEST)
+t = saved_test.agg(F.count("*").alias("rows"), F.min("tax_year").alias("lo"), F.max("tax_year").alias("hi"),
+                   F.sum(F.col("exam_result").isNotNull().cast("int")).alias("label_filled")).first()
+assert saved_test.columns == validate_columns
+assert (t["rows"], t["lo"], t["hi"], t["label_filled"]) == (spark.table(NEW_TABLE).count(), 2024, 2024, 0)
+print(f"Wrote {FEATURES_TEST}: {t['rows']} rows, {len(validate_columns)} columns, exam_result empty on all rows")
+
+# COMMAND ----------
+
+# DBTITLE 1,Score 2024 and set the group's list
+# Score the 2024 returns with the chosen candidate; same feature steps and row order as in training.
+# The list: full capacity (4 per 100 scored), ties broken by return_id ascending. A score orders the examiners' work;
+# it is never a finding about a taxpayer, and whether a return is opened stays a person's decision.
+test_pdf = prepare_features(spark.table(FEATURES_TEST)).orderBy("return_id").toPandas()
+test_ids = test_pdf["return_id"].to_numpy(dtype=str)
+test_score = chosen_model.predict_proba(test_pdf[FEATURES].astype(float))[:, 1]
+test_selected, test_cutoff, test_capacity, _ = capacity_flags(test_score, test_ids)
+
+scores_sdf = spark.createDataFrame(pd.DataFrame({"return_id": test_ids, "change_score": test_score.astype(float),
+                                                 "selected": test_selected.astype(int)}))
+scored_test = spark.table(FEATURES_TEST).select(*validate_columns).join(scores_sdf, "return_id", "inner")
+scored_test.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(FEATURES_TEST)
+
+# The group's list, in score order with the tie rule.
+list_order = np.lexsort((test_ids, -test_score))
+new_returns_list = pd.DataFrame({"return_id": test_ids[list_order], "change_score": test_score[list_order],
+                                 "selected": test_selected[list_order]})
+print(f"{CHOSEN_NAME}: {len(test_score)} returns scored, capacity {test_capacity}, cutoff {test_cutoff:.6f}, "
+      f"{int(test_selected.sum())} on the list")
+display(new_returns_list[new_returns_list["selected"] == 1].reset_index(drop=True))
+
+# COMMAND ----------
+
+# DBTITLE 1,Capacity check table, 2023 and 2024
+# Rule 7 check table for the report: each candidate on the 2023 holdout, and the chosen candidate on the 2024 batch.
+check_rows = [r for r in check_rows if r["batch"] != "2024 new returns"]  # rerun-safe
+check_rows.append(capacity_check("2024 new returns", CHOSEN_NAME, test_score, test_selected, test_cutoff, test_capacity))
+capacity_table = pd.DataFrame(check_rows)
+assert capacity_table.iloc[-1]["flagged"] == capacity_table.iloc[-1]["capacity"] == 20
+display(capacity_table)
+
+# COMMAND ----------
+
+# DBTITLE 1,Write prediction exports
+# Exports written straight from the arrays used to evaluate (2023) and serve (2024), at full score precision.
+OUTPUTS.mkdir(exist_ok=True)
+holdout_predictions = pd.concat([
+    pd.DataFrame({"run_id": results[name]["run_id"], "return_id": valid_ids,
+                  "change_score": results[name]["change_score"],
+                  "selected": results[name]["selected"].astype(int), "actual_change": y_valid.astype(int)})
+    for name in run_names
+], ignore_index=True)
+holdout_predictions.to_csv(OUTPUTS / "holdout_predictions.csv", index=False, float_format="%.17g")
+new_returns_list.to_csv(OUTPUTS / "new_returns_list.csv", index=False, float_format="%.17g")
+print(f"Wrote holdout_predictions.csv ({len(holdout_predictions)} rows) and new_returns_list.csv ({len(new_returns_list)} rows)")
+
+# COMMAND ----------
+
+# DBTITLE 1,Verify outcome 4 exports
+# Read the exports back and check them against runs.csv, the flags and features_test.
+hp = pd.read_csv(OUTPUTS / "holdout_predictions.csv")
+nl = pd.read_csv(OUTPUTS / "new_returns_list.csv")
+rc = pd.read_csv(OUTPUTS / "runs.csv").set_index("run_id")
+
+assert list(hp.columns) == ["run_id", "return_id", "change_score", "selected", "actual_change"] and len(hp) == 2 * len(valid_ids)
+for rid, g in hp.groupby("run_id"):
+    s, a = g["selected"], g["actual_change"]
+    counts = {"tn": ((s == 0) & (a == 0)).sum(), "fp": ((s == 1) & (a == 0)).sum(),
+              "fn": ((s == 0) & (a == 1)).sum(), "tp": ((s == 1) & (a == 1)).sum()}
+    assert all(counts[k] == rc.loc[rid, f"metrics.{k}"] for k in counts), (rid, counts)
+    assert s.sum() == 40 and g["return_id"].is_unique
+
+assert list(nl.columns) == ["return_id", "change_score", "selected"] and len(nl) == 500 and nl["selected"].sum() == 20
+assert nl["change_score"].is_monotonic_decreasing and (nl["selected"].iloc[:20] == 1).all()
+listed_in_table = {r["return_id"] for r in spark.table(FEATURES_TEST).filter("selected = 1").select("return_id").collect()}
+assert listed_in_table == set(nl.loc[nl["selected"] == 1, "return_id"])
+assert np.allclose(hp.loc[hp["run_id"] == CHOSEN_RUN_ID, "change_score"].to_numpy(), results[CHOSEN_NAME]["change_score"], rtol=0, atol=1e-15)
+print(f"Exports check out. Chosen: {CHOSEN_NAME} ({CHOSEN_RUN_ID}); 2024 list: {int(nl['selected'].sum())} of {len(nl)} returns.")
 
 # COMMAND ----------
 
