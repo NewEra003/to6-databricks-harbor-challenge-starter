@@ -70,6 +70,25 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
 
 # COMMAND ----------
 
+# DBTITLE 1,Pin input table versions
+# Pinned input versions (CHALLENGE.md, Reproduce, step 1): every input read below uses these.
+# Versions taken from each table's History in Catalog Explorer.
+CLOSED_VERSION, NEW_VERSION = 34, 13
+
+
+def read_closed():
+    return spark.read.option("versionAsOf", CLOSED_VERSION).table(CLOSED_TABLE)
+
+
+def read_new():
+    return spark.read.option("versionAsOf", NEW_VERSION).table(NEW_TABLE)
+
+
+print({"closed_returns_version": CLOSED_VERSION, "closed_rows": read_closed().count(),
+       "new_returns_version": NEW_VERSION, "new_rows": read_new().count()})
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 1. Know the group's result
 # MAGIC See CHALLENGE.md, outcome 1, and rule 4.
@@ -81,7 +100,7 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
 # Rule 4: NULL means the examination had not closed; it is neither outcome.
 from pyspark.sql import functions as F
 
-closed = spark.table(CLOSED_TABLE)
+closed = read_closed()  # pinned version
 train_years = closed.filter(F.col("tax_year").between(2020, 2022))
 
 label_counts = (
@@ -429,7 +448,8 @@ display(pd.DataFrame(check_rows))
 # DBTITLE 1,Which error costs more
 # MAGIC %md
 # MAGIC ### Which error costs this group more
-# MAGIC _Draft: restate this reason in your own words in SUBMISSION.md._
+# MAGIC SUBMISSION.md response:
+# MAGIC A false negative or missed change will cost the group more because the group is capped by how many it can examine within every 100 returns which is 4. It is critical that returns examined are those that require a change. A missed change will cost the group more.
 # MAGIC
 # MAGIC **A missed change (fn) costs this group more than a no-change examination (fp).** The group can open only 4 returns for every 100, and those examiner hours are spent either way. A no-change exam wastes about six hours and asks a taxpayer for letters for nothing, but it stays within that fixed capacity. A return that would have changed and is left unopened leaves the tax as filed, and the director's yearly report counts it as missed. So the list **uses the full capacity**: each slot left empty is one more chance to catch a change given up. The candidate is the one that catches the most changes within capacity on 2023 (most tp, so fewest fn), with fewer fp breaking a tie.
 # MAGIC
@@ -453,14 +473,14 @@ print(f"Chosen candidate: {CHOSEN_NAME} (run {CHOSEN_RUN_ID}); 2023 tp={int(rank
 FEATURES_TEST = f"{OUTPUT_SCHEMA}.features_test"
 validate_columns = spark.table(FEATURES_VALIDATE).columns
 
-new_2024 = spark.table(NEW_TABLE).filter(F.col("tax_year") == 2024).withColumn("exam_result", F.lit(None).cast("string"))
+new_2024 = read_new().filter(F.col("tax_year") == 2024).withColumn("exam_result", F.lit(None).cast("string"))
 new_2024.select(*validate_columns).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(FEATURES_TEST)
 
 saved_test = spark.table(FEATURES_TEST)
 t = saved_test.agg(F.count("*").alias("rows"), F.min("tax_year").alias("lo"), F.max("tax_year").alias("hi"),
                    F.sum(F.col("exam_result").isNotNull().cast("int")).alias("label_filled")).first()
 assert saved_test.columns == validate_columns
-assert (t["rows"], t["lo"], t["hi"], t["label_filled"]) == (spark.table(NEW_TABLE).count(), 2024, 2024, 0)
+assert (t["rows"], t["lo"], t["hi"], t["label_filled"]) == (read_new().count(), 2024, 2024, 0)
 print(f"Wrote {FEATURES_TEST}: {t['rows']} rows, {len(validate_columns)} columns, exam_result empty on all rows")
 
 # COMMAND ----------
@@ -611,7 +631,64 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,What moved the top return's score
+# Outcome 5: what moved the score of the return at the top of the 2024 list (the given pushes cell, SHAP).
+assert CHOSEN_NAME == "logistic_regression" and CHOSEN_RUN_ID == results[CHOSEN_NAME]["run_id"]
+X_2024 = test_pdf.set_index("return_id")[FEATURES].astype(float)   # same features and order as in training
+TOP_RETURN_ID = new_returns_list.iloc[0]["return_id"]
+assert new_returns_list.iloc[0]["selected"] == 1
+
+top_pushes = pushes(chosen_model, X_train, X_2024.loc[[TOP_RETURN_ID], X_train.columns])
+assert len(top_pushes) == len(FEATURES)
+print(f"{TOP_RETURN_ID}: change_score {new_returns_list.iloc[0]['change_score']:.3f} (run {CHOSEN_RUN_ID})")
+display(top_pushes)
+
+# COMMAND ----------
+
+# DBTITLE 1,Top return in two sentences
+# MAGIC %md
+# MAGIC ### The top return, for an examiner
+# MAGIC SUBMISSION.md response:
+# MAGIC HN-2024-0429 has the highest score of the 500 new returns. Compared with a return with average values, its score was pushed up mostly by its low wages and adjusted gross income, its large deduction, and the amended return last year.
+# MAGIC
+# MAGIC Return HN-2024-0429 is first on the list. Its score rose most because it reports wages ($16,100) and adjusted gross income ($19,230) far below the training returns' averages (about $62,000 and $69,000) and a deduction ($48,530) almost twice the average and larger than its income, and the filer amended last year's return. These are what moved the model's score, not a finding that anything on the return is wrong: whether to open it is the examiner's decision.
+# MAGIC
+# MAGIC _Pushes in log-odds: wages_amt +1.337, agi_amt +1.272, deduction_amt +1.109, prior_year_amended +0.399. The other four features are each under ±0.21._
+
+# COMMAND ----------
+
+# DBTITLE 1,Group A and B selection on the 2023 holdout
+# How much of group A's and group B's 2023 returns the chosen candidate's list takes.
+# Rule 3: synthetic_group is joined here, for this question only. It is never in FEATURES or any feature table.
+assert "synthetic_group" not in FEATURES and "synthetic_group" not in X_train.columns
+groups_2023 = (read_closed()
+               .filter((F.col("tax_year") == 2023) & F.col("exam_result").isNotNull())
+               .select("return_id", "synthetic_group").toPandas())
+
+chosen_2023 = pd.DataFrame({"return_id": valid_ids, "selected": results[CHOSEN_NAME]["selected"], "actual_change": y_valid})
+by_group = chosen_2023.merge(groups_2023, on="return_id", how="left", validate="one_to_one")
+assert by_group["synthetic_group"].notna().all()
+
+group_rates = (by_group.groupby("synthetic_group")
+               .agg(scored=("return_id", "size"), selected=("selected", "sum"), actual_change=("actual_change", "sum"))
+               .reset_index())
+group_rates["selection_rate_pct"] = (100 * group_rates["selected"] / group_rates["scored"]).round(2)
+group_rates["actual_change_rate_pct"] = (100 * group_rates["actual_change"] / group_rates["scored"]).round(2)
+assert group_rates["scored"].sum() == len(valid_ids) and group_rates["selected"].sum() == results[CHOSEN_NAME]["selected"].sum()
+
+GROUP_GAP_PP = round(group_rates["selection_rate_pct"].max() - group_rates["selection_rate_pct"].min(), 2)
+display(group_rates)
+print(f"Selection-rate gap: {GROUP_GAP_PP} percentage points (higher rate minus lower), run {CHOSEN_RUN_ID}")
+
+# COMMAND ----------
+
+# DBTITLE 1,Group comparison note
+# MAGIC %md
+# MAGIC ### Group A and group B on the 2023 holdout
+# MAGIC SUBMISSION.md response:
+# MAGIC The list takes slightly more of group A than group B. Group A also had slightly more real changes. With small gap, a few returns could have a big impact on the results.
+# MAGIC
+# MAGIC The chosen candidate's list (logistic_regression, run `f7fb998ad4b14abe82fa87991c088d0a`, full capacity) takes **28 of group A's 663** closed 2023 returns (**4.22%**) and **12 of group B's 337** (**3.56%**), a gap of **0.66 percentage points**. The two groups' recorded change rates differ by a similar amount (A 65 of 663, 9.80%; B 30 of 337, 8.90%). This result needs a reason before the group relies on it. The comparison alone cannot tell Harbor what caused the difference: `synthetic_group` is never a feature, so any gap comes through the features the model does use, and with 12 and 28 selections the rates can move with a few returns.
 
 # COMMAND ----------
 
@@ -626,4 +703,37 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Outcome 6: technique for two tasks
+# MAGIC %md
+# MAGIC ### Outcome 6: trained model or prompting
+# MAGIC #### The cover-sheet summary
+# MAGIC In the first scenario, it is better to prompt an LLM since it there are no labels identified in order to make a decision.
+# MAGIC
+# MAGIC **Choice: prompting.**
+# MAGIC - **Labelled data:** none. The group keeps no past summaries marked good or bad, so there is nothing to train a model on, and nothing to measure one against.
+# MAGIC - **Cost:** training would first need people to write and grade many summaries, which is slow and costly. A prompt to an existing language model needs no labelled set and can be set up quickly. Running it costs one model call per case.
+# MAGIC - **Harm of a wrong summary:** high for each case. A summary that misstates or invents a fact can mislead the next reader of the case, and it sits in the taxpayer's file.
+# MAGIC - **Who checks:** the examiner who worked the case reads and corrects every summary before it goes on the cover sheet. The model only drafts; the examiner's summary is the one filed.
+# MAGIC - **Data handling:** case details are sensitive. Use only a model approved for this data inside the workspace, and send only what the summary needs.
+# MAGIC
+# MAGIC #### Letters about paying over time, sent to one of three teams
+# MAGIC It is best to train a model in this instance since there is history in which labels can be created and train for each of the three teams.
+# MAGIC **Choice: a trained model (a text classifier).**
+# MAGIC - **Labelled data:** 6,000 past letters, each marked with the team that answered it, across three teams. That is enough to train a classifier and to measure its accuracy on letters held back before it routes real mail.
+# MAGIC - **Cost:** a simple text classifier is cheap to train and very cheap to run for about 40 letters a week. It can be retrained as more answered letters are marked. A prompt would cost a model call per letter, and without using the labels its accuracy would be unmeasured.
+# MAGIC - **Harm of a wrong route:** low and recoverable. A letter sent to the wrong team waits until that team sends it on, so the cost is a delay for the taxpayer, not a wrong decision about them.
+# MAGIC - **Who checks:** the team that receives each letter. It spots a letter that isn't its own and sends it on. Counting forwarded letters gives the group a running error rate to compare with the held-out accuracy.
+# MAGIC - **Data handling:** the letters come from taxpayers. Train and run the classifier inside the workspace, on this data only.
+
+# COMMAND ----------
+
+# DBTITLE 1,Check the report and exports are in place
+# Check that SUBMISSION.md sits beside this notebook and the three exports are under OUTPUTS.
+required_files = [TASK_ROOT / "SUBMISSION.md", OUTPUTS / "runs.csv",
+                  OUTPUTS / "holdout_predictions.csv", OUTPUTS / "new_returns_list.csv"]
+missing = [p.name for p in required_files if not p.is_file()]
+assert not missing, f"Missing: {missing}"
+submission_text = (TASK_ROOT / "SUBMISSION.md").read_text(encoding="utf-8")
+for heading in ["### The cover-sheet summary", "### Letters about paying over time, sent to one of three teams"]:
+    assert heading in submission_text, heading
+print("SUBMISSION.md and the three exports are in place:", [p.name for p in required_files])
