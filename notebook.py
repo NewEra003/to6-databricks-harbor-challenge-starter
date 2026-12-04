@@ -76,7 +76,87 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Count exam_result values, 2020-2022
+# Outcome 1: count the label's values in the training years, 2020-2022 (rule 5).
+# Rule 4: NULL means the examination had not closed; it is neither outcome.
+from pyspark.sql import functions as F
+
+closed = spark.table(CLOSED_TABLE)
+train_years = closed.filter(F.col("tax_year").between(2020, 2022))
+
+label_counts = (
+    train_years.groupBy(F.coalesce(F.col("exam_result"), F.lit("NULL (not closed)")).alias("exam_result"))
+    .count()
+    .orderBy(F.desc("count"))
+)
+display(label_counts)
+
+# COMMAND ----------
+
+# DBTITLE 1,Majority-class baseline accuracy
+# Baseline: the share of closed 2020-2022 returns that hold the majority value.
+# Every candidate must beat this accuracy. NULLs are left out (rule 4).
+train_closed = train_years.filter(F.col("exam_result").isNotNull())
+majority = train_closed.groupBy("exam_result").count().orderBy(F.desc("count")).first()
+BASELINE_ACCURACY = majority["count"] / train_closed.count()
+
+print(f"Majority value: {majority['exam_result']!r} ({majority['count']} of {train_closed.count()} closed returns)")
+print(f"BASELINE_ACCURACY = {BASELINE_ACCURACY:.4f}")
+
+# COMMAND ----------
+
+# DBTITLE 1,Create features_train
+# features_train: 2020-2022 returns with a closed result (rules 4 and 5).
+# Left out: filer_zip (rule 2, where the filer lives), posted_adjustment_amt (written when a case closes,
+# so it leaks the result; rule 1), synthetic_group (rule 3). exam_result is kept as the label.
+# NULLs in withholding_amt are kept so a missing amount stays different from a true zero.
+FEATURES_TRAIN = f"{OUTPUT_SCHEMA}.features_train"
+EXCLUDED_COLUMNS = ["filer_zip", "posted_adjustment_amt", "synthetic_group"]
+
+features_train = (
+    closed.filter(F.col("tax_year").between(2020, 2022) & F.col("exam_result").isNotNull())
+    .drop(*EXCLUDED_COLUMNS)
+)
+features_train.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(FEATURES_TRAIN)
+print(f"Wrote {FEATURES_TRAIN}")
+
+# COMMAND ----------
+
+# DBTITLE 1,Verify features_train
+# Check the saved table against what it should hold.
+saved = spark.table(FEATURES_TRAIN)
+expected_columns = ["return_id", "tax_year", "wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt",
+                    "total_tax_amt", "withholding_amt", "prior_year_amended", "exam_result"]
+assert saved.columns == expected_columns, saved.columns
+
+check = saved.agg(
+    F.count("*").alias("rows"),
+    F.sum(F.col("exam_result").isNull().cast("int")).alias("null_label"),
+    F.min("tax_year").alias("min_year"),
+    F.max("tax_year").alias("max_year"),
+    F.sum(F.col("withholding_amt").isNull().cast("int")).alias("withholding_null"),
+    F.sum((F.col("withholding_amt") == 0).cast("int")).alias("withholding_zero"),
+).first()
+source_withholding_null = train_closed.filter(F.col("withholding_amt").isNull()).count()
+
+assert check["rows"] == train_closed.count()
+assert check["null_label"] == 0
+assert (check["min_year"], check["max_year"]) == (2020, 2022)
+assert check["withholding_null"] == source_withholding_null
+print(f"features_train checks passed: {check['rows']} rows, {len(saved.columns)} columns")
+
+# COMMAND ----------
+
+# DBTITLE 1,Outcome 1 summary
+# MAGIC %md
+# MAGIC ### Outcome 1: what the label records and the accuracy to beat
+# MAGIC **Label.** `exam_result` is the group's recorded result of a *closed* examination, written by the case records when the examination closes: `change` or `no change`. NULL means the examination had not closed when the extract was made; under rule 4 it is neither outcome and is never trained on or scored. Source: `training.to6_challenge4_inputs.closed_returns`.
+# MAGIC
+# MAGIC **Counts before training (tax years 2020-2022, 2,150 rows):** no change 1,808, change 192, NULL 150.
+# MAGIC
+# MAGIC **Baseline.** The majority class in the 2,000 closed 2020-2022 returns is `no change` (1,808 of 2,000), so **every candidate must beat accuracy 0.904** (`BASELINE_ACCURACY`). That baseline never flags a single change, so accuracy alone can't choose the list. Outcome 4 judges the errors that matter to the group.
+# MAGIC
+# MAGIC **features_train** (`training.to6_c4_dbbd558d0c45.features_train`): the 2,000 closed 2020-2022 returns. It drops `filer_zip`, `posted_adjustment_amt` and `synthetic_group` and keeps `exam_result` as the label. `withholding_amt` keeps its 157 NULLs apart from its 92 true zeros.
 
 # COMMAND ----------
 
@@ -86,7 +166,56 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Choose features and handle empty amounts
+# Outcome 2: what the model may learn from (rules 1 to 3).
+# Only withholding_amt has empty amounts (closed_returns and new_returns). The amount columns can also hold true zeros
+# (e.g. withholding_amt, total_tax_amt). A 0/1 flag keeps "missing" apart from "zero": the empty amount is filled with 0
+# and withholding_amt_missing = 1 marks it. The fill is a constant, not fitted to any data, so 2023 never shapes it (rule 5).
+AMOUNT_FEATURES = ["wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt", "total_tax_amt", "withholding_amt"]
+FEATURES = AMOUNT_FEATURES + ["withholding_amt_missing", "prior_year_amended"]
+LEFT_OUT = ["return_id", "tax_year", "filer_zip", "posted_adjustment_amt", "synthetic_group", "exam_result"]
+
+
+def prepare_features(df):
+    """Same steps for 2020-2022, 2023 and 2024: add the missing flag, then fill the empty amount."""
+    return (
+        df.withColumn("withholding_amt_missing", F.col("withholding_amt").isNull().cast("int"))
+        .withColumn("withholding_amt", F.coalesce(F.col("withholding_amt"), F.lit(0.0)))
+    )
+
+
+train_features = prepare_features(spark.table(FEATURES_TRAIN))
+
+# Check: every feature is present and none is empty; missing and true zero stay apart.
+assert all(c in train_features.columns for c in FEATURES)
+check = train_features.agg(
+    *[F.sum(F.col(c).isNull().cast("int")).alias(f"{c}_null") for c in FEATURES],
+    F.sum("withholding_amt_missing").alias("missing_flagged"),
+    F.sum(((F.col("withholding_amt") == 0) & (F.col("withholding_amt_missing") == 0)).cast("int")).alias("true_zero"),
+).first()
+assert all(check[f"{c}_null"] == 0 for c in FEATURES)
+print(f"Features ({len(FEATURES)}): {FEATURES}")
+print(f"withholding_amt: {check['missing_flagged']} missing (flag = 1), {check['true_zero']} true zeros (flag = 0)")
+
+# COMMAND ----------
+
+# DBTITLE 1,Outcome 2 feature defense
+# MAGIC %md
+# MAGIC ### Outcome 2: features kept, and why
+# MAGIC Every feature kept is known when a new return is scored, before anyone selects it (rule 1).
+# MAGIC
+# MAGIC | Feature | Source field | Reason | Timing |
+# MAGIC | --- | --- | --- | --- |
+# MAGIC | `wages_amt` | Form 1040 body: wages | income level the tax is figured on | when filed |
+# MAGIC | `wages_prior_year_amt` | previous year's Form 1040 body: wages | a jump from last year's wages can mean unreported or misstated income | previous year's return, before this one |
+# MAGIC | `agi_amt` | Form 1040 body: adjusted gross income | income after adjustments; a gap from wages points to other income or adjustments | when filed |
+# MAGIC | `deduction_amt` | Form 1040 body: standard or itemized deduction | large deductions are a common source of change | when filed |
+# MAGIC | `total_tax_amt` | Form 1040 body: total tax | the tax the filer reported, which an examination may change | when filed |
+# MAGIC | `withholding_amt` | Form 1040 body: federal tax withheld | withholding out of line with tax or wages can mean a misstated return | when filed |
+# MAGIC | `withholding_amt_missing` | made from `withholding_amt` (1 = the extract holds no amount) | keeps a missing amount apart from a true zero (it is filled with 0, flagged 1) | when filed |
+# MAGIC | `prior_year_amended` | group's filing records: 1 if the previous year's return was amended | a filer who corrected last year may have errors this year | before this year's return is filed |
+# MAGIC
+# MAGIC **Left out:** `return_id` (a key, no signal), `tax_year` (2024 lies outside the training years, so the model can't learn from it), `filer_zip` (where the filer lives, rule 2), `posted_adjustment_amt` (written when a case closes, so it leaks the result, rule 1), `synthetic_group` (rule 3), `exam_result` (the label).
 
 # COMMAND ----------
 
